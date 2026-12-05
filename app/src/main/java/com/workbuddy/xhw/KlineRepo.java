@@ -1,0 +1,342 @@
+package com.workbuddy.xhw;
+
+import java.io.*;
+import java.util.*;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * 日K（腾讯前复权）取数 + 翻页 + 本地缓存（照抄 kline.py）。
+ * 一页 800 根，往前翻最多 16 页；缓存按“换日定型点”判新鲜。
+ */
+final class KlineRepo {
+    private static final String BASE_HK = "https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get";
+    private static final String BASE_ALL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get";
+    private static final int PAGE = 800, MAX_BARS = 7500, MAX_PAGES = 16;
+    private static final String EMPTY_ERR = "空节点";
+
+    private final File dataDir;
+    /** 解析结果内存缓存：同一 mtime 不重复读盘/解析 JSON（一次 7500 根约 1MB，重复解析很伤） */
+    private final Map<String, Object[]> parsedCache = new HashMap<>();
+
+    KlineRepo(File dataDir) {
+        this.dataDir = dataDir;
+        if (!dataDir.exists()) dataDir.mkdirs();
+    }
+
+    private File cacheFile(String tcode) {
+        String safe = tcode == null ? "unknown" : tcode.replaceAll("[^0-9a-zA-Z]", "").toLowerCase(Locale.US);
+        if (safe.isEmpty()) safe = "unknown";
+        return new File(dataDir, "kline_" + safe + ".json");
+    }
+
+    /** 按代码选接口：港股沿用 hkfqkline（复权口径与桌面一致），美股/A股/指数走通用 fqkline。 */
+    private static String baseFor(String tcode) {
+        String l = tcode == null ? "" : tcode.toLowerCase(Locale.US);
+        return l.startsWith("hk") ? BASE_HK : BASE_ALL;
+    }
+
+    /** 取一页日K：多源容灾。A股新浪优先（不易限流），其余腾讯优先；失败依次兜底。 */
+    private static Object[] fetchPage(String tcode, String end, int count, int timeoutMs) {
+        String l = tcode == null ? "" : tcode.toLowerCase(Locale.US);
+        boolean aShare = l.startsWith("sh") || l.startsWith("sz");
+        StringBuilder errs = new StringBuilder();
+        // 1) 主源
+        Object[] r = aShare
+                ? fetchPageSina(tcode, count, timeoutMs)
+                : fetchPageTencent(tcode, end, count, timeoutMs);
+        if (Boolean.TRUE.equals(r[0])) return r;
+        errs.append(String.valueOf(r[2]));
+        // 2) 腾讯（A股走通用源兜底；非A股已经是腾讯，跳过重复）
+        if (aShare) {
+            r = fetchPageTencent(tcode, end, count, timeoutMs);
+            if (Boolean.TRUE.equals(r[0])) return r;
+            errs.append("；腾讯：").append(String.valueOf(r[2]));
+        }
+        // 3) 东财兜底
+        Object[] em = fetchPageEm(tcode, end, count, timeoutMs);
+        if (Boolean.TRUE.equals(em[0])) return em;
+        errs.append("；东财：").append(String.valueOf(em[2]));
+        return new Object[]{false, new ArrayList<Bar>(), errs.toString()};
+    }
+
+    /** 新浪 A 股日K：一次取 datalen 根（最大约 1023），JSONP 包裹需提取。 */
+    private static Object[] fetchPageSina(String tcode, int count, int timeoutMs) {
+        String symbol = tcode.trim().toLowerCase(Locale.US);
+        int len = Math.max(count, 800);
+        if (len > 1023) len = 1023;
+        String url = "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_=/CN_MarketDataService.getKLineData"
+                + "?symbol=" + symbol + "&scale=240&ma=no&datalen=" + len;
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Referer", "https://finance.sina.com.cn");
+        try {
+            String text = HttpUtil.getText(url, "UTF-8", headers, timeoutMs);
+            int p = text.indexOf('('), q = text.lastIndexOf(')');
+            if (p < 0 || q <= p) return new Object[]{false, new ArrayList<Bar>(), "新浪格式异常"};
+            String json = text.substring(p + 1, q).trim();
+            JSONArray rows = new JSONArray(json);
+            List<Bar> bars = new ArrayList<>();
+            for (int i = 0; i < rows.length(); i++) {
+                JSONObject o = rows.optJSONObject(i);
+                if (o == null) continue;
+                String date = o.optString("day", "");
+                Double close = HttpUtil.finite(o.optString("close", ""));
+                if (close == null || date.length() < 10) continue;
+                bars.add(new Bar(date, HttpUtil.finite(o.optString("open", "")), close,
+                        HttpUtil.finite(o.optString("high", "")), HttpUtil.finite(o.optString("low", "")),
+                        HttpUtil.finite(o.optString("volume", ""))));
+            }
+            if (bars.isEmpty()) return new Object[]{false, new ArrayList<Bar>(), "新浪解析失败"};
+            return new Object[]{true, bars, ""};
+        } catch (Exception e) {
+            return new Object[]{false, new ArrayList<Bar>(), "新浪请求失败：" + e.getMessage()};
+        }
+    }
+
+    /** 腾讯源：qfqday 优先，港股走 hkfqkline、其余走 fqkline。 */
+    private static Object[] fetchPageTencent(String tcode, String end, int count, int timeoutMs) {
+        String url = baseFor(tcode) + "?param=" + tcode + ",day,," + (end == null ? "" : end) + "," + count + ",qfq";
+        try {
+            String text = HttpUtil.getText(url, "UTF-8", null, timeoutMs);
+            JSONObject env = new JSONObject(text);
+            Object code = env.opt("code");
+            if (code != null && !"0".equals(String.valueOf(code))) {
+                return new Object[]{false, new ArrayList<Bar>(), "接口返回 " + code};
+            }
+            JSONObject data = env.optJSONObject("data");
+            JSONObject node = data == null ? null : data.optJSONObject(tcode);
+            if (node == null) return new Object[]{false, new ArrayList<Bar>(), "没有该代码的日K"};
+            JSONArray rows = node.optJSONArray("qfqday");
+            if (rows == null || rows.length() == 0) rows = node.optJSONArray("day");
+            if (rows == null || rows.length() == 0) return new Object[]{false, new ArrayList<Bar>(), EMPTY_ERR};
+            List<Bar> bars = new ArrayList<>();
+            for (int i = 0; i < rows.length(); i++) {
+                JSONArray row = rows.optJSONArray(i);
+                if (row == null || row.length() < 3) continue;
+                String date = String.valueOf(row.opt(0));
+                Double close = HttpUtil.finite(String.valueOf(row.opt(2)));
+                if (close == null || date.length() < 10) continue;
+                Double open = row.length() > 1 ? HttpUtil.finite(String.valueOf(row.opt(1))) : null;
+                Double high = row.length() > 3 ? HttpUtil.finite(String.valueOf(row.opt(3))) : null;
+                Double low = row.length() > 4 ? HttpUtil.finite(String.valueOf(row.opt(4))) : null;
+                Double vol = row.length() > 5 ? HttpUtil.finite(String.valueOf(row.opt(5))) : 0.0;
+                bars.add(new Bar(date, open, close, high, low, vol));
+            }
+            if (bars.isEmpty()) return new Object[]{false, new ArrayList<Bar>(), "日K解析失败"};
+            return new Object[]{true, bars, ""};
+        } catch (Exception e) {
+            return new Object[]{false, new ArrayList<Bar>(), "腾讯请求失败：" + e.getMessage()};
+        }
+    }
+
+    /** 东财 code → secid：沪1./深0./港股116./港股指数124./美股105. */
+    private static String emSecid(String tcode) {
+        if (tcode == null) return "";
+        String s = tcode.trim();
+        String l = s.toLowerCase(Locale.US);
+        if (l.startsWith("hk")) {
+            String body = s.substring(2).trim();
+            return body.matches("\\d{5}") ? "116." + body : "124." + body.toUpperCase(Locale.US);
+        }
+        if (l.startsWith("us")) return "105." + s.substring(2).trim().toUpperCase(Locale.US);
+        if (l.startsWith("sh")) return "1." + s.substring(2).trim();
+        if (l.startsWith("sz")) return "0." + s.substring(2).trim();
+        return "";
+    }
+
+    /** 东方财富兜底源：前复权日K，独立于腾讯，避免单一源限流导致空白。 */
+    private static Object[] fetchPageEm(String tcode, String end, int count, int timeoutMs) {
+        String secid = emSecid(tcode);
+        if (secid.isEmpty()) return new Object[]{false, new ArrayList<Bar>(), "不支持的代码"};
+        String endYmd = (end == null || end.isEmpty()) ? "20500101" : end.replace("-", "");
+        String url = "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=" + secid
+                + "&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56"
+                + "&klt=101&fqt=1&end=" + endYmd + "&lmt=" + count;
+        try {
+            String text = HttpUtil.getText(url, "UTF-8", null, timeoutMs);
+            JSONObject env = new JSONObject(text);
+            JSONObject data = env.optJSONObject("data");
+            if (data == null) return new Object[]{false, new ArrayList<Bar>(), "东财无数据"};
+            JSONArray klines = data.optJSONArray("klines");
+            if (klines == null || klines.length() == 0) return new Object[]{false, new ArrayList<Bar>(), EMPTY_ERR};
+            List<Bar> bars = new ArrayList<>();
+            for (int i = 0; i < klines.length(); i++) {
+                String[] f = String.valueOf(klines.opt(i)).split(",");
+                if (f.length < 5) continue;
+                String date = f[0].trim();
+                Double close = HttpUtil.finite(f[2]);
+                if (close == null || date.length() < 10) continue;
+                Double vol = f.length > 5 ? HttpUtil.finite(f[5]) : 0.0;
+                bars.add(new Bar(date, HttpUtil.finite(f[1]), close,
+                        HttpUtil.finite(f[3]), HttpUtil.finite(f[4]), vol == null ? 0.0 : vol));
+            }
+            if (bars.isEmpty()) return new Object[]{false, new ArrayList<Bar>(), "东财解析失败"};
+            return new Object[]{true, bars, ""};
+        } catch (Exception e) {
+            return new Object[]{false, new ArrayList<Bar>(), "东财请求失败：" + e.getMessage()};
+        }
+    }
+
+    /** 整段回溯：按“止日”往前翻页，直到凑够 MAX_BARS 或到上市前 */
+    private static Object[] backfill(String tcode, int timeoutMs) {
+        Map<String, Bar> got = new LinkedHashMap<>();
+        String end = null;
+        String err = "";
+        int pages = 0;
+        while (got.size() < MAX_BARS && pages < MAX_PAGES) {
+            Object[] r = fetchPage(tcode, end, PAGE, timeoutMs);
+            pages++;
+            if (!Boolean.TRUE.equals(r[0])) { err = (String) r[2]; break; }
+            @SuppressWarnings("unchecked") List<Bar> bars = (List<Bar>) r[1];
+            int fresh = 0;
+            for (Bar b : bars) if (!got.containsKey(b.date)) { got.put(b.date, b); fresh++; }
+            if (fresh == 0) break;
+            if (bars.size() < PAGE) break;
+            String minDate = null;
+            for (Bar b : bars) if (minDate == null || b.date.compareTo(minDate) < 0) minDate = b.date;
+            end = ParamCalc.addDays(minDate, -1);
+            // 翻页间隔只用于礼貌限速，120ms 拖慢首屏，降到 50ms
+            try { Thread.sleep(50); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+        }
+        List<Bar> sorted = new ArrayList<>(got.values());
+        Collections.sort(sorted, (a, b) -> a.date.compareTo(b.date));
+        if (sorted.isEmpty()) return new Object[]{false, new ArrayList<Bar>(), err.isEmpty() ? EMPTY_ERR : err};
+        if (sorted.size() > MAX_BARS) sorted = new ArrayList<>(sorted.subList(sorted.size() - MAX_BARS, sorted.size()));
+        return new Object[]{true, sorted, ""};
+    }
+
+    /** 读缓存：{updated, bars}；坏了当没有 */
+    private JSONObject loadCache(String tcode) {
+        File f = cacheFile(tcode);
+        if (!f.exists() || f.length() > 64L * 1024 * 1024) return null;
+        try (Reader r = new InputStreamReader(new FileInputStream(f), "UTF-8")) {
+            StringBuilder sb = new StringBuilder();
+            char[] buf = new char[8192];
+            int n;
+            while ((n = r.read(buf)) != -1) sb.append(buf, 0, n);
+            JSONObject d = new JSONObject(sb.toString());
+            JSONArray arr = d.optJSONArray("bars");
+            if (arr == null || arr.length() == 0) return null;
+            return d;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void put(org.json.JSONObject o, String k, Object v) {
+        try { o.put(k, v); } catch (Exception ignored) {}
+    }
+    private static void put(org.json.JSONArray a, Object v) {
+        try { a.put(v); } catch (Exception ignored) {}
+    }
+    /** JSON 数组 → bars（坏行丢弃） */
+    private static List<Bar> parseBars(JSONArray arr) {
+        List<Bar> out = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            String date = o.optString("date", "");
+            Double close = HttpUtil.finite(o.opt("close") == null ? null : String.valueOf(o.opt("close")));
+            if (close == null || date.length() < 10) continue;
+            out.add(new Bar(date,
+                    HttpUtil.finite(o.opt("open") == null ? null : String.valueOf(o.opt("open"))),
+                    close,
+                    HttpUtil.finite(o.opt("high") == null ? null : String.valueOf(o.opt("high"))),
+                    HttpUtil.finite(o.opt("low") == null ? null : String.valueOf(o.opt("low"))),
+                    HttpUtil.finite(o.opt("volume") == null ? null : String.valueOf(o.opt("volume")))));
+        }
+        return out;
+    }
+
+    private boolean saveCache(String tcode, List<Bar> bars) {
+        try {
+            JSONArray arr = new JSONArray();
+            for (Bar b : bars) {
+                JSONObject o = new JSONObject();
+                put(o, "date", b.date);
+                putNum(o, "open", b.open); putNum(o, "close", b.close);
+                putNum(o, "high", b.high); putNum(o, "low", b.low); putNum(o, "volume", b.volume);
+                put(arr, o);
+            }
+            JSONObject env = new JSONObject();
+            put(env, "updated", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                    .format(new Date()));
+            put(env, "bars", arr);
+            File tmp = new File(dataDir, cacheFile(tcode).getName() + ".tmp");
+            try (Writer w = new OutputStreamWriter(new FileOutputStream(tmp), "UTF-8")) {
+                w.write(env.toString());
+            }
+            // renameTo 在目标已存在时部分文件系统会失败：先删旧文件再改名
+            File target = cacheFile(tcode);
+            if (target.exists() && !target.delete()) return false;
+            boolean ok = tmp.renameTo(target);
+            if (ok) parsedCache.clear();   // mtime 已变，作废旧解析结果
+            return ok;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static void putNum(JSONObject o, String k, Double v) {
+        if (v != null && v == v && Math.abs(v) < 1e15) {
+            try { o.put(k, v); } catch (Exception ignored) {}
+        }
+    }
+
+    /** 缓存拉取时刻 */
+    public String pullTime(String tcode) {
+        JSONObject c = loadCache(tcode);
+        return c == null ? null : c.optString("updated", "");
+    }
+
+    /** 缓存是否新鲜：A股/港股按北京自然日；美股按各自收盘定型点。 */
+    private boolean cacheFresh(JSONObject c, int mkt) {
+        String up = c.optString("updated", "");
+        if (up.length() < 19) return false;
+        if (mkt == 1 || mkt == 2) return up.substring(0, 10).equals(UsSession.bjDate());
+        return up.compareTo(UsSession.lastBarClose(mkt)) >= 0;
+    }
+
+    /** 读取+解析缓存；同一文件 mtime 直接命中内存，避免每分钟重复读盘/解析几 MB JSON。 */
+    private List<Bar> cachedBars(String tcode, JSONObject c) {
+        File f = cacheFile(tcode);
+        long mtime = f.exists() ? f.lastModified() : 0;
+        String key = tcode + "|" + mtime;
+        Object[] hit = parsedCache.get(key);
+        if (hit != null) {
+            @SuppressWarnings("unchecked") List<Bar> mem = (List<Bar>) hit[1];
+            return mem;
+        }
+        List<Bar> bars = parseBars(c.optJSONArray("bars"));
+        parsedCache.clear();          // 只保留最近一个，避免占内存
+        parsedCache.put(key, new Object[]{c, bars});
+        return bars;
+    }
+
+    /** 日K统一入口。返回 {ok, bars, err, src}
+     *  src: cache=新鲜缓存 / stale=旧缓存(可先出数,由调用方后台强刷) / net=本次联网 */
+    public Object[] daily(String tcode, boolean force, int timeoutMs) {
+        int mkt = UsSession.marketIdx(tcode);
+        if (!force) {
+            JSONObject c = loadCache(tcode);
+            if (c != null) {
+                boolean fresh = cacheFresh(c, mkt);
+                return new Object[]{true, cachedBars(tcode, c), "", fresh ? "cache" : "stale"};
+            }
+        }
+        Object[] r = backfill(tcode, timeoutMs);
+        if (Boolean.TRUE.equals(r[0])) {
+            @SuppressWarnings("unchecked") List<Bar> bars = (List<Bar>) r[1];
+            saveCache(tcode, bars);
+            return new Object[]{true, bars, "", "net"};
+        }
+        JSONObject c = loadCache(tcode);
+        if (c != null) {
+            String up = c.optString("updated", "");
+            return new Object[]{true, cachedBars(tcode, c),
+                    r[2] + "（改用 " + (up.length() >= 10 ? up.substring(0, 10) : up) + " 的缓存）", "cache"};
+        }
+        return new Object[]{false, new ArrayList<Bar>(), r[2], "net"};
+    }
+}
