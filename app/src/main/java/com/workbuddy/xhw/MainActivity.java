@@ -248,7 +248,7 @@ public class MainActivity extends Activity {
         row2.addView(nearEt, lp(42));
         row2.addView(Ui.tv(this, "%", 11, Ui.HEAD), lp(15));
         row2.addView(space(this), lp(10));
-        row2.addView(Ui.tv(this, "刷新", 10, Ui.HEAD), lp(30));
+        row2.addView(Ui.tv(this, "间隔", 10, Ui.HEAD), lp(30));
         secEt = Ui.et(this, String.valueOf(cfg.refreshSec()), 10, 30);
         secEt.setOnFocusChangeListener((v, f) -> {
             if (f) {
@@ -284,6 +284,7 @@ public class MainActivity extends Activity {
         perEt.addTextChangedListener(watch(perEt));
         bindEnter(perEt);
         row2.addView(perEt, lp(40));
+        row2.addView(Ui.tv(this, "股", 11, Ui.HEAD), lp(15));
         box.addView(row2, new LinearLayout.LayoutParams(-1, -2));
 
         paintAlert();
