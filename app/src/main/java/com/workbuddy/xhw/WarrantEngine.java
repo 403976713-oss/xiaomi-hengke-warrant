@@ -87,27 +87,31 @@ final class WarrantEngine {
             r.oshare = w.oshare;
             r.issueSize = w.issueSize;
             r.turn = turnoverRatio(q == null ? null : q.volume, w.issueSize, w.oshare);
-            if (r.w != null && r.strike != null && r.ratio != null && r.remain != null && r.remain > 0) {
+            // 2026-12-09 选优方法：IV 取 HKEX 列13、Δ 取列12（每轮Δ×100）。
+            // 每股Δ = (Delta%/100) × 换股比，等价于 BS 的 N(d1)（认沽用 |Δ|）。
+            // 盘中轮价/成交额/正股价仍取实时，但 Δ/IV 用表内静态值，避免反推噪声。
+            if (w.ivCsv != null && w.ivCsv > 0) r.iv = w.ivCsv / 100.0;   // CSV 里是百分数
+            if (w.deltaCsv != null && r.ratio != null && r.ratio > 0) {
+                r.delta = (w.deltaCsv / 100.0) * r.ratio;                 // 每股Δ
+            }
+            // 表内缺 Δ/IV 时（老缓存/无该列），退回用当前轮价反推，保证不空白
+            if (r.iv == null && r.w != null && r.strike != null && r.ratio != null
+                    && r.remain != null && r.remain > 0) {
                 double t = r.remain / 365.0;
                 r.iv = Pricing.impliedIv(s, r.strike, t, r.w * r.ratio, r.kind);
-                if (r.iv != null) {
-                    r.delta = Pricing.bsDelta(s, r.strike, t, r.iv, r.kind);
-                    r.lev = Pricing.effLeverage(r.delta, s, r.w, r.ratio);
-                }
+                if (r.iv != null) r.delta = Pricing.bsDelta(s, r.strike, t, r.iv, r.kind);
             }
-            // 收盘/休市取不到实时轮价时，用池内缓存 IV 反推一个理论轮价，
-            // 让认购/认沽仍能排序并展示（iv 由 HKEX 表给出，非实时）。
+            if (r.delta != null && s > 0 && r.w != null && r.ratio != null) {
+                r.lev = Pricing.effLeverage(r.delta, s, r.w, r.ratio);
+            }
+            // 收盘/休市取不到实时轮价时，用表内 IV 反推一个理论轮价，让认购/认沽仍能排序展示
             boolean noLive = r.w == null || r.w <= 0;
-            if (noLive && w.ivCsv != null && w.ivCsv > 0 && r.strike != null
+            if (noLive && r.iv != null && r.iv > 0 && r.strike != null
                     && r.ratio != null && r.ratio > 0 && r.remain != null && r.remain > 0) {
-                double t = r.remain / 365.0;
-                double iv = w.ivCsv / 100.0;   // CSV 里是百分数
-                Double theo = Pricing.predictPrice(s, r.strike, r.remain, iv, r.kind, r.ratio);
+                Double theo = Pricing.predictPrice(s, r.strike, r.remain, r.iv, r.kind, r.ratio);
                 if (theo != null && theo > 0) {
                     r.w = theo;
-                    r.iv = iv;
-                    r.delta = Pricing.bsDelta(s, r.strike, t, iv, r.kind);
-                    r.lev = Pricing.effLeverage(r.delta, s, r.w, r.ratio);
+                    if (r.delta != null && s > 0) r.lev = Pricing.effLeverage(r.delta, s, r.w, r.ratio);
                     r.src = "cache";   // 标记为估算价
                 }
             }
@@ -259,20 +263,19 @@ final class WarrantEngine {
                 }
             }
             scoreGroup(elig, cfg, levMax);
+            // 2026-12-09 方法：认购/认沽按六项评分总分降序，纯以评分为准。
+            // 不再用「区间来回 ROI 优先」——杠杆高多来自深度价外，Δ低/跟手差，
+            // 六项里的跟手、打和会把这类轮压下去，避免挑到数字漂亮却不跟手的轮。
             for (Row r : elig) {
-                double roi = roundTrip(r, band, predDays);
-                r.roi = Double.isNaN(roi) ? null : roi;
                 if (band != null) {
                     double k = r.strike == null ? band[1] : r.strike;
                     r.mDist = Math.abs(k - band[1]) / ((band[2] - band[0]) != 0 ? (band[2] - band[0]) : 1);
                 } else r.mDist = 0.0;
             }
             elig.sort((a, b) -> {
-                int c = Integer.compare(roiBucket(a.roi), roiBucket(b.roi));
+                int c = Double.compare(-nz(a.score), -nz(b.score));
                 if (c != 0) return c;
-                c = Double.compare(nz(a.mDist), nz(b.mDist));
-                if (c != 0) return c;
-                c = Double.compare(-nz(a.score), -nz(b.score));
+                c = Double.compare(nz(a.mDist), nz(b.mDist));   // 同分时行使价近中枢者优先
                 if (c != 0) return c;
                 return String.valueOf(a.code).compareTo(String.valueOf(b.code));
             });

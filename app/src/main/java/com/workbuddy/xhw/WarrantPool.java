@@ -14,11 +14,15 @@ import org.json.JSONObject;
 /** HKEX 全市场轮证表 → 小米轮证池（照抄 pool.py 的筛选口径）。 */
 final class WarrantPool {
     private static final String URL = "https://www.hkex.com.hk/eng/dwrc/search/dwFullList.csv";
+    // 缓存结构版本：v1.9 起轮证条目带 delta_csv/iv_csv，旧缓存无这些字段会导致新选法不生效。
+    // 版本不匹配即作废、用随包新种子重建，确保升级后立即按新口径选优。
+    private static final int CACHE_SCHEMA = 2;
 
     static class Warrant {
         String code, issuer, kind, maturity, u;
         double strike, ratio, toCsv;
         Double ivCsv;
+        Double deltaCsv;   // HKEX 列12 Delta%（每轮Δ×100）；每股Δ=(deltaCsv/100)×换股比
         Double oshare, issueSize;
         int remain;
     }
@@ -57,6 +61,9 @@ final class WarrantPool {
         if (f.length() > 64L * 1024 * 1024) return null;
         try {
             JSONObject d = new JSONObject(new String(Files.readAllBytes(f.toPath()), "UTF-8"));
+            // 版本校验：旧版缓存没有 delta_csv/iv_csv，结构版本不符则作废重建，
+            // 否则升级后当天非 force 会一直复用旧缓存、新选法不生效。
+            if (d.optInt("schema", 0) != CACHE_SCHEMA) return null;
             // 双保险：缓存内每一条都必须属于该标的，否则整份作废
             JSONArray arr = d.optJSONArray("pool");
             if (arr == null || arr.length() == 0) return null;
@@ -84,6 +91,7 @@ final class WarrantPool {
             }
             if (mine.length() == 0) return;
             JSONObject out = new JSONObject();
+            put(out, "schema", CACHE_SCHEMA);
             put(out, "built", today());
             put(out, "seed", true);
             put(out, "pool", mine);
@@ -201,6 +209,7 @@ final class WarrantPool {
                 put(w, "remain", remain);
                 put(w, "to_csv", to);
                 put(w, "iv_csv", num(r[13]));
+                put(w, "delta_csv", num(r[12]));   // 列12 Delta%（每轮Δ×100）
                 put(w, "oshare", num(r[11]));
                 put(w, "issue_size", num(r[10]));
                 if (remain < minDays || to < minTurnover) continue;
@@ -211,6 +220,8 @@ final class WarrantPool {
         put(meta, "n_call", nCall);
         put(meta, "n_put", nPut);
         JSONObject out = new JSONObject();
+        put(out, "schema", CACHE_SCHEMA);
+        put(out, "built", today());   // 顶层也写一份，供 readCache 的 fresh 判断使用
         put(out, "meta", meta);
         put(out, "pool", pool);
         return out;
@@ -232,6 +243,7 @@ final class WarrantPool {
             w.ratio = o.optDouble("ratio", 0);
             w.toCsv = o.optDouble("to_csv", 0);
             w.ivCsv = o.has("iv_csv") && !o.isNull("iv_csv") ? o.optDouble("iv_csv") : null;
+            w.deltaCsv = o.has("delta_csv") && !o.isNull("delta_csv") ? o.optDouble("delta_csv") : null;
             w.oshare = o.has("oshare") && !o.isNull("oshare") ? o.optDouble("oshare") : null;
             w.issueSize = o.has("issue_size") && !o.isNull("issue_size") ? o.optDouble("issue_size") : null;
             w.remain = o.optInt("remain", 0);
@@ -273,7 +285,9 @@ final class WarrantPool {
                     if (raw.length < 100000 || raw.length > 32L * 1024 * 1024) {
                         throw new IOException("HKEX 返回数据异常：" + raw.length + " 字节");
                     }
-                    csv = new File(dataDir, "hkex_" + new SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date()) + ".csv");
+                    // eng 版（chi 版返回空表），文件名与每日优选口径一致
+                    csv = new File(dataDir, "hkex_dwFullList_"
+                            + new SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date()) + "_eng.csv");
                     try (OutputStream out = new FileOutputStream(csv)) { out.write(raw); }
                 } catch (Exception ignored) {
                     csv = null;
