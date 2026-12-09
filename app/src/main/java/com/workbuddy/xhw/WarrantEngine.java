@@ -97,12 +97,21 @@ final class WarrantEngine {
             if (w.deltaCsv != null && r.ratio != null && r.ratio > 0) {
                 r.delta = (w.deltaCsv / 100.0) * r.ratio;                 // 每股Δ
             }
-            // 表内缺 Δ/IV 时（老缓存/无该列），退回用当前轮价反推，保证不空白
+            // 2026-12-09 修复：HKEX 表内认沽没有 Δ 列（覆盖 0/10），但 IV 有值。
+            // 若 Δ 缺失而 IV 有值，用表内 IV 经 BS 反推 Δ（认沽返回负值，后续评分/杠杆一律 abs），
+            // 否则认沽全部 delta=null 被 rankAndScore 过滤，界面落到 bestFromPool 按成交额取最大
+            // （误显示 19094/18401）。这样认购仍用表内 Δ，认沽用表内 IV 反推，两端口径一致。
+            if (r.delta == null && r.iv != null && r.iv > 0 && s > 0
+                    && r.strike != null && r.strike > 0 && r.remain != null && r.remain > 0) {
+                double t = r.remain / 365.0;
+                r.delta = Pricing.bsDelta(s, r.strike, t, r.iv, r.kind);
+            }
+            // 表内 Δ/IV 都缺时（老缓存/无该列），退回用当前轮价反推，保证不空白
             if (r.iv == null && r.w != null && r.strike != null && r.ratio != null
                     && r.remain != null && r.remain > 0) {
                 double t = r.remain / 365.0;
                 r.iv = Pricing.impliedIv(s, r.strike, t, r.w * r.ratio, r.kind);
-                if (r.iv != null) r.delta = Pricing.bsDelta(s, r.strike, t, r.iv, r.kind);
+                if (r.iv != null && r.delta == null) r.delta = Pricing.bsDelta(s, r.strike, t, r.iv, r.kind);
             }
             if (r.delta != null && s > 0 && r.w != null && r.ratio != null) {
                 r.lev = Pricing.effLeverage(r.delta, s, r.w, r.ratio);
