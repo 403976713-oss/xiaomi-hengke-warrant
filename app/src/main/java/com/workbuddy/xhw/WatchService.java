@@ -322,10 +322,17 @@ public class WatchService extends Service {
         Map<String, List<Row>> best = new LinkedHashMap<>();
         Quote curQ = merged.get(current);
         double s = curQ == null ? 0 : curQ.price;
-        if (s > 0 && !DataBus.pool.isEmpty() && DataBus.targets.length == 2 && DataBus.targets[0].length > 0) {
+        if (s > 0 && !DataBus.pool.isEmpty()) {
             try {
                 List<Row> rows = WarrantEngine.buildRows(cfg, DataBus.pool, merged, s, new Date());
-                best = WarrantEngine.rankAndScore(cfg, rows, DataBus.targets[0], DataBus.targets[1]);
+                // 2026-12-09 修复：目标价(日K参数)冷启动/清缓存后可能尚未算好(targets 为空)。
+                // 旧逻辑在 targets 为空时整段跳过选优，DataBus.warrants 留空，界面遂落到
+                // WarrantStripView.bestFromPool 按 toCsv(成交额)取最大——那不是选优结果，
+                // 会稳定显示成交额最大的轮(如 20101)。改为传空 targets 让 band=null，
+                // 仍按六项评分择优，保证任何时刻底部显示的都是真正的评分第一。
+                double[] tc = DataBus.targets.length > 0 ? DataBus.targets[0] : new double[0];
+                double[] tp = DataBus.targets.length > 1 ? DataBus.targets[1] : new double[0];
+                best = WarrantEngine.rankAndScore(cfg, rows, tc, tp);
             } catch (Exception ignored) {}
         }
         DataBus.warrants = best;

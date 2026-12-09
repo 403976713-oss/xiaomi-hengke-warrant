@@ -58,7 +58,10 @@ final class WarrantEngine {
     private static int daysBetween(String ymd, Date today) {
         try {
             SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
-            return (int) ((today.getTime() - f.parse(ymd).getTime()) / 86400000L);
+            // 2026-12-09 修复：剩余天数 = 到期日 - 今天（必须为正）。
+            // 原写成 today - maturity，得到负数，导致所有轮被 min_days 过滤掉、
+            // 选优结果为空、界面落到 bestFromPool 按成交额兜底（误显示 20101）。
+            return (int) ((f.parse(ymd).getTime() - today.getTime()) / 86400000L);
         } catch (Exception e) { return -9999; }
     }
 
