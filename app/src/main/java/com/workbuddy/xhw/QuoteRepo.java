@@ -17,14 +17,25 @@ final class QuoteRepo {
 
     private QuoteRepo() {}
 
-    /** 港股代码归一：数字补 5 位，字母指数转大写；美股保留 us 前缀。 */
+    /** 行情请求代码归一：港股数字补 5 位/字母指数转大写；美股去掉交易所后缀；A股原样放行。
+     *  2026-12-18 修复：旧版只认 hk/us，A股 sh/sz/bj 返回空被丢弃、美股带 .OQ/.N 后缀
+     *  三源全不认，导致 A股/美股永远没现价。这里放行 A股、剥掉美股后缀。 */
     static String asHk(String symbol) {
         String s = symbol == null ? "" : symbol.trim();
         String low = s.toLowerCase(Locale.US);
         if (low.startsWith("us")) {
             String body = s.substring(2).trim();
+            String up = body.toUpperCase(Locale.US);
+            // 搜索结果存的是 usAAPL.OQ / usBRK.B.N，行情源只认纯 ticker
+            if (up.endsWith(".OQ")) body = body.substring(0, body.length() - 3);
+            else if (up.endsWith(".N") || up.endsWith(".O")) body = body.substring(0, body.length() - 2);
             if (body.matches("[A-Za-z0-9.\\-]{1,8}")) return "us" + body.toUpperCase(Locale.US);
             return "";
+        }
+        // A股：sh/sz/bj + 6 位数字，原样放行（东财/腾讯都认这个格式）
+        if ((low.startsWith("sh") || low.startsWith("sz") || low.startsWith("bj"))
+                && s.length() == 8 && s.substring(2).matches("\\d{6}")) {
+            return low.substring(0, 2) + s.substring(2);
         }
         if (low.startsWith("hk")) s = s.substring(2).trim();
         if (s.matches("\\d{1,5}")) {
@@ -38,7 +49,10 @@ final class QuoteRepo {
 
     static String shortCode(String code) {
         String s = code == null ? "" : code.trim();
-        if (s.toLowerCase(Locale.US).startsWith("hk") || s.toLowerCase(Locale.US).startsWith("us")) {
+        String low = s.toLowerCase(Locale.US);
+        // 2026-12-18：补 sh/sz/bj，否则 emSecid("sh600519") 会拼成 1.sh600519
+        if (low.startsWith("hk") || low.startsWith("us")
+                || low.startsWith("sh") || low.startsWith("sz") || low.startsWith("bj")) {
             return s.substring(2);
         }
         return s;
@@ -104,16 +118,17 @@ final class QuoteRepo {
         return out;
     }
 
-    /** 东财：JSON；正股/窝轮 116，指数 124，必须分组请求。 */
+    /** 东财：JSON；港股正股/窝轮 116，港股指数 124，沪深A股 1/0，美股 105，必须按市场分组请求。 */
     static Map<String, Quote> fetchEm(List<String> codes, int timeoutMs) {
         Map<String, Quote> out = new HashMap<>();
         Map<String, Map<String, String>> groups = new LinkedHashMap<>();
-        groups.put("116.", new LinkedHashMap<>());
-        groups.put("124.", new LinkedHashMap<>());
         for (String c : codes) {
             String secid = emSecid(c);
-            if (secid.startsWith("116.")) groups.get("116.").put(secid, c);
-            else if (secid.startsWith("124.")) groups.get("124.").put(secid, c);
+            if (secid.isEmpty()) continue;
+            int dot = secid.indexOf('.');
+            if (dot < 0) continue;
+            String prefix = secid.substring(0, dot + 1);
+            groups.computeIfAbsent(prefix, k -> new LinkedHashMap<>()).put(secid, c);
         }
         for (Map.Entry<String, Map<String, String>> g : groups.entrySet()) {
             if (g.getValue().isEmpty()) continue;
@@ -204,9 +219,14 @@ final class QuoteRepo {
     static Map<String, Quote> fetchQuotes(List<String> codes, int timeoutMs) {
         Map<String, Quote> out = new LinkedHashMap<>();
         List<String> todo = new ArrayList<>();
+        // 归一化代码 → 原始代码：界面按 currentCode(原始，如 usAAPL.OQ) 取价，
+        // 轮证按 asHk(归一化) 取价，两者都要在结果里留一份键。
+        Map<String, String> normToOrig = new LinkedHashMap<>();
         for (String c : codes) {
             String k = asHk(c);
-            if (!k.isEmpty() && !todo.contains(k)) todo.add(k);
+            if (k.isEmpty()) continue;
+            if (!normToOrig.containsKey(k)) normToOrig.put(k, c);
+            if (!todo.contains(k)) todo.add(k);
         }
         Map<String, Quote> sina = fetchSina(todo, timeoutMs);
         for (Map.Entry<String, Quote> e : sina.entrySet()) out.put(e.getKey(), e.getValue());
@@ -238,6 +258,14 @@ final class QuoteRepo {
                 if (fresh.premium != null) old.premium = fresh.premium;
                 if (fresh.lot != null) old.lot = fresh.lot;
             }
+        }
+        // 原始代码别名：归一化键(如 usAAPL)和原始键(如 usAAPL.OQ)都指向同一报价对象，
+        // 这样界面按 currentCode 取、轮证按 asHk 取都能命中。
+        for (Map.Entry<String, String> e : normToOrig.entrySet()) {
+            String norm = e.getKey(), orig = e.getValue();
+            if (norm.equals(orig)) continue;
+            Quote q = out.get(norm);
+            if (q != null) out.put(orig, q);
         }
         return out;
     }

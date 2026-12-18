@@ -259,7 +259,9 @@ public class WatchService extends Service {
             DataBus.note = "行情异常：" + t.getMessage();
         } finally {
             int mkt = UsSession.marketIdx(cfg.currentCode());
-            long wait = UsSession.isOpen(mkt) ? cfg.refreshSec() * 1000L : 60_000L;
+            // 2026-12-18：收盘后原固定 60s，切换股票后现价最长要等 60s 才补上，
+            // 体感就是"没刷新、没现价"。缩短到 15s，失败再退到 30s。
+            long wait = UsSession.isOpen(mkt) ? cfg.refreshSec() * 1000L : 15_000L;
             if (failCount >= 2) wait = Math.max(wait, 30_000L);
             long spent = System.currentTimeMillis() - t0;
             handler.postDelayed(this::quoteLoop, Math.max(500, wait - spent));
